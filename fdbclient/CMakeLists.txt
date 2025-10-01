@@ -63,6 +63,42 @@ if(BUILD_AZURE_BACKUP)
 endif()
 
 
+set(BUILD_GCS_BACKUP OFF CACHE BOOL "Build Google Cloud Storage backup client")
+if(BUILD_GCS_BACKUP)
+  add_compile_definitions(BUILD_GCS_BACKUP)
+  set(FDBCLIENT_SRCS
+    ${FDBCLIENT_SRCS}
+    gcs_backup/BackupContainerGoogleCloudStorage.actor.cpp)
+
+  configure_file(googlecloudstorage.cmake googlecloudstorage-download/CMakeLists.txt)
+
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -G "${CMAKE_GENERATOR}" .
+    RESULT_VARIABLE results
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-download
+  )
+
+  if(results)
+    message(FATAL_ERROR "Configuration step for GoogleCloudStorage has Failed. ${results}")
+  endif()
+
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} --build . --config Release
+    RESULT_VARIABLE results
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-download
+  )
+
+  if(results)
+    message(FATAL_ERROR "Build step for GoogleCloudStorage has Failed. ${results}")
+  endif()
+
+  add_subdirectory(
+    ${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-src
+    ${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-build
+  )
+endif()
+
+
 if(WITH_AWS_BACKUP)
   add_compile_definitions(WITH_AWS_BACKUP)
   include(awssdk)
@@ -170,6 +206,11 @@ target_link_libraries(fdbclientlinktest PRIVATE fdbclient rapidxml) # re-link ra
 if(BUILD_AZURE_BACKUP)
   target_link_libraries(fdbclient PRIVATE curl azure-storage-lite)
   target_link_libraries(fdbclient_sampling PRIVATE curl azure-storage-lite)
+endif()
+
+if(BUILD_GCS_BACKUP)
+  target_link_libraries(fdbclient PRIVATE google-cloud-cpp::storage)
+  target_link_libraries(fdbclient_sampling PRIVATE google-cloud-cpp::storage)
 endif()
 
 if(WITH_AWS_BACKUP)

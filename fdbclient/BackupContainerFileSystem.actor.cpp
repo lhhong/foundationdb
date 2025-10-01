@@ -24,6 +24,9 @@
 #ifdef BUILD_AZURE_BACKUP
 #include "fdbclient/BackupContainerAzureBlobStore.h"
 #endif
+#ifdef BUILD_GCS_BACKUP
+#include "fdbclient/BackupContainerGoogleCloudStorage.h"
+#endif
 #include "fdbclient/BackupContainerFileSystem.h"
 #include "fdbclient/BackupContainerLocalDirectory.h"
 #include "fdbclient/BackupContainerS3BlobStore.h"
@@ -1759,6 +1762,19 @@ Reference<BackupContainerFileSystem> BackupContainerFileSystem::openContainerFS(
 				r = makeReference<BackupContainerAzureBlobStore>(
 				    endpoint, accountName, containerName, encryptionKeyFileName);
 			}
+		}
+#endif
+#ifdef BUILD_GCS_BACKUP
+		else if (u.startsWith("gcs://"_sr)) {
+			u.eat("gcs://"_sr);
+			auto bucketName = u.eat("/"_sr).toString();
+			auto prefix = u.toString();
+			if (prefix.empty()) {
+				prefix = "";
+			} else if (!prefix.empty() && prefix.back() != '/') {
+				prefix += "/";
+			}
+			r = makeReference<BackupContainerGoogleCloudStorage>(bucketName, prefix, encryptionKeyFileName);
 		}
 #endif
 		else {
