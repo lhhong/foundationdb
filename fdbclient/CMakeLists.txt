@@ -62,6 +62,16 @@ if(BUILD_AZURE_BACKUP)
   )
 endif()
 
+set(BUILD_GCS_BACKUP OFF CACHE BOOL "Build Google Cloud Storage backup client")
+if(BUILD_GCS_BACKUP)
+  add_compile_definitions(BUILD_GCS_BACKUP)
+  set(FDBCLIENT_SRCS
+    ${FDBCLIENT_SRCS}
+    gcs_backup/BackupContainerGoogleCloudStorage.actor.cpp)
+  
+  message(STATUS "Building with GCS backup support enabled")
+endif()
+
 
 if(WITH_AWS_BACKUP)
   add_compile_definitions(WITH_AWS_BACKUP)
@@ -170,6 +180,12 @@ target_link_libraries(fdbclientlinktest PRIVATE fdbclient rapidxml) # re-link ra
 if(BUILD_AZURE_BACKUP)
   target_link_libraries(fdbclient PRIVATE curl azure-storage-lite)
   target_link_libraries(fdbclient_sampling PRIVATE curl azure-storage-lite)
+endif()
+
+if(BUILD_GCS_BACKUP)
+  # Note: GCS library linking will be added once the actual library is properly built
+  # For now, this enables the preprocessor flag and includes the source files
+  message(STATUS "Building with GCS backup support (library linking to be implemented)")
 endif()
 
 if(WITH_AWS_BACKUP)

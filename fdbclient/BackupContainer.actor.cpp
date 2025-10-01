@@ -40,6 +40,9 @@
 #ifdef BUILD_AZURE_BACKUP
 #include "fdbclient/BackupContainerAzureBlobStore.h"
 #endif
+#ifdef BUILD_GCS_BACKUP
+#include "fdbclient/BackupContainerGoogleCloudStorage.h"
+#endif
 #include "fdbclient/BackupContainerFileSystem.h"
 #include "fdbclient/BackupContainerLocalDirectory.h"
 #include "fdbclient/BackupContainerS3BlobStore.h"
@@ -251,6 +254,9 @@ std::vector<std::string> IBackupContainer::getURLFormats() {
 	return {
 #ifdef BUILD_AZURE_BACKUP
 		BackupContainerAzureBlobStore::getURLFormat(),
+#endif
+#ifdef BUILD_GCS_BACKUP
+		BackupContainerGoogleCloudStorage::getURLFormat(),
 #endif
 		BackupContainerLocalDirectory::getURLFormat(),
 		BackupContainerS3BlobStore::getURLFormat(),
