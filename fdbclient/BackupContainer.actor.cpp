@@ -346,6 +346,15 @@ Reference<IBackupContainer> IBackupContainer::openContainer(const std::string& u
 			}
 		}
 #endif
+#ifdef BUILD_GCS_BACKUP
+		else if (u.startsWith("gcs://"_sr)) {
+			u.eat("gcs://"_sr);
+			// URL format: gcs://<project_id>/<bucket_name>/
+			auto projectId = u.eat("/"_sr).toString();
+			auto bucketName = u.eat("/"_sr).toString();
+			r = makeReference<BackupContainerGoogleCloudStorage>(projectId, bucketName, encryptionKeyFileName);
+		}
+#endif
 		else {
 			lastOpenError = "invalid URL prefix";
 			throw backup_invalid_url();

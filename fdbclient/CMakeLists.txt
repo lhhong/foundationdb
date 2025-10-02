@@ -68,6 +68,36 @@ if(BUILD_GCS_BACKUP)
   set(FDBCLIENT_SRCS
     ${FDBCLIENT_SRCS}
     gcs_backup/BackupContainerGoogleCloudStorage.actor.cpp)
+
+  configure_file(googlecloudstorage.cmake googlecloudstorage-download/CMakeLists.txt)
+
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -G "${CMAKE_GENERATOR}" .
+    RESULT_VARIABLE results
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-download
+  )
+
+  if(results)
+    message(FATAL_ERROR "Configuration step for GoogleCloudStorage has Failed. ${results}")
+  endif()
+
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} --build . --config Release
+    RESULT_VARIABLE results
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-download
+  )
+
+  if(results)
+    message(FATAL_ERROR "Build step for GoogleCloudStorage has Failed. ${results}")
+  endif()
+
+  # Add the GCS installation directory to the prefix path for finding packages
+  list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-install")
+  
+  # Find the installed google-cloud-cpp package
+  find_package(google_cloud_cpp_storage REQUIRED
+    PATHS "${CMAKE_CURRENT_BINARY_DIR}/googlecloudstorage-install"
+    NO_DEFAULT_PATH)
   
   message(STATUS "Building with GCS backup support enabled")
 endif()
@@ -183,9 +213,8 @@ if(BUILD_AZURE_BACKUP)
 endif()
 
 if(BUILD_GCS_BACKUP)
-  # Note: GCS library linking will be added once the actual library is properly built
-  # For now, this enables the preprocessor flag and includes the source files
-  message(STATUS "Building with GCS backup support (library linking to be implemented)")
+  target_link_libraries(fdbclient PRIVATE google-cloud-cpp::storage)
+  target_link_libraries(fdbclient_sampling PRIVATE google-cloud-cpp::storage)
 endif()
 
 if(WITH_AWS_BACKUP)
