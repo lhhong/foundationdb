@@ -739,6 +739,31 @@ ACTOR Future<Void> updateSecret_impl(Reference<S3BlobStoreEndpoint> b) {
 		}
 
 		JSONDoc doc(f.get().get());
+		if (b->isGcp) {
+			TraceEvent("S3BlobStoreUsingGCS")
+				.detail("Endpoint", b->host)
+				.detail("Service", b->service);
+
+			S3BlobStoreEndpoint::Credentials creds = b->credentials.get();
+			std::string key;
+			if (doc.tryGet("client_email", key)) {
+				creds.key = key;
+			} else {
+				TraceEvent(SevWarn, "S3BlobStoreAuthEmailFAILED")
+					.detail("CredentialFileKey", credentialsFileKey);
+				continue;
+			}
+			std::string secret;
+			if (doc.tryGet("private_key", secret)) {
+				creds.secret = secret;
+			} else {
+				TraceEvent(SevWarn, "S3BlobStoreAuthPrivKeyFAILED")
+					.detail("CredentialFileKey", credentialsFileKey);
+				continue;
+			}
+			b->credentials = creds;
+			return Void();
+		}
 		if (doc.has("accounts") && doc.last().type() == json_spirit::obj_type) {
 			JSONDoc accounts(doc.last().get_obj());
 			if (accounts.has(credentialsFileKey, false) && accounts.last().type() == json_spirit::obj_type) {
@@ -945,9 +970,9 @@ void setHeaders(Reference<S3BlobStoreEndpoint> bstore, Reference<HTTP::OutgoingR
 	// Finish/update the request headers (which includes Date header)
 	// This must be done AFTER the connection is ready because if credentials are coming from disk they are
 	// refreshed when a new connection is established and setAuthHeaders() would need the updated secret.
-	if (bstore->credentials.present() && !bstore->credentials.get().securityToken.empty())
+	if (!bstore->isGcp && bstore->credentials.present() && !bstore->credentials.get().securityToken.empty())
 		req->data.headers["x-amz-security-token"] = bstore->credentials.get().securityToken;
-	if (CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER) {
+	if (bstore->isGcp || CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER) {
 		bstore->setV4AuthHeaders(req->verb, req->resource, req->data.headers);
 	} else {
 		bstore->setAuthHeaders(req->verb, req->resource, req->data.headers);
@@ -1771,8 +1796,8 @@ void S3BlobStoreEndpoint::setV4AuthHeaders(std::string const& verb,
 	ASSERT(!headers["Host"].empty());
 	// Be careful. There is x-amz-content-sha256 for auth and then
 	// x-amz-checksum-sha256 for object integrity check.
-	headers["x-amz-content-sha256"] = "UNSIGNED-PAYLOAD";
-	headers["x-amz-date"] = amzDate;
+	headers[headerPrefix + "content-sha256"] = "UNSIGNED-PAYLOAD";
+	headers[headerPrefix + "date"] = amzDate;
 	std::vector<std::pair<std::string, std::string>> headersList;
 	headersList.push_back({ "host", trim_copy(headers["Host"]) + "\n" });
 	if (headers.find("Content-Type") != headers.end())
@@ -1780,7 +1805,7 @@ void S3BlobStoreEndpoint::setV4AuthHeaders(std::string const& verb,
 	if (headers.find("Content-MD5") != headers.end())
 		headersList.push_back({ "content-md5", trim_copy(headers["Content-MD5"]) + "\n" });
 	for (auto h : headers) {
-		if (StringRef(h.first).startsWith("x-amz"_sr))
+		if (StringRef(h.first).startsWith(headerPrefix))
 			headersList.push_back({ to_lower_copy(h.first), trim_copy(h.second) + "\n" });
 	}
 	std::sort(headersList.begin(), headersList.end());
@@ -1792,7 +1817,26 @@ void S3BlobStoreEndpoint::setV4AuthHeaders(std::string const& verb,
 	}
 	signedHeaders.pop_back();
 	std::string canonicalRequest = verb + "\n" + canonicalURI + "\n" + canonicalQueryString + "\n" + canonicalHeaders +
-	                               "\n" + signedHeaders + "\n" + headers["x-amz-content-sha256"];
+	                               "\n" + signedHeaders + "\n" + headers[headerPrefix + "content-sha256"];
+	
+	if (isGcp) {
+		// ************* TASK 2: CREATE THE STRING TO SIGN*************
+		std::string algorithm = "GOOG4-HMAC-SHA256";
+		std::string credentialScope = dateStamp + "/us-central1/storage/goog4_request"; 
+		std::string stringToSign =
+			algorithm + "\n" + amzDate + "\n" + credentialScope + "\n" + sha256_hex(canonicalRequest);
+
+		// ************* TASK 3: CALCULATE THE SIGNATURE *************
+		// Create the signing key using the function defined above.
+		std::string signingKey =
+			hmac_sha256(hmac_sha256(hmac_sha256(hmac_sha256("AWS4" + secretKey, dateStamp), region), "s3"), "aws4_request");
+		// Sign the string_to_sign using the signing_key
+		std::string signature = hmac_sha256_hex(signingKey, stringToSign);
+		// ************* TASK 4: ADD SIGNING INFORMATION TO THE Header *************
+		std::string authorizationHeader = algorithm + " " + "Credential=" + accessKey + "/" + credentialScope + ", " +
+										"SignedHeaders=" + signedHeaders + ", " + "Signature=" + signature;
+		headers["Authorization"] = authorizationHeader;
+	}
 
 	// ************* TASK 2: CREATE THE STRING TO SIGN*************
 	std::string algorithm = "AWS4-HMAC-SHA256";
@@ -1875,7 +1919,7 @@ ACTOR Future<std::string> readEntireFile_impl(Reference<S3BlobStoreEndpoint> bst
 	state HTTP::Headers headers;
 	// Set this header on the GET for it to volunteer saved checksum in the response headers.
 	// See https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html#API_GetObject_RequestSyntax
-	headers["x-amz-checksum-mode"] = "ENABLED";
+	headers[bstore->headerPrefix + "checksum-mode"] = "ENABLED";
 	Reference<HTTP::IncomingResponse> r =
 	    wait(doRequest_impl(bstore, "GET", resource, headers, nullptr, 0, { 200, 404 }));
 	if (r->code == 404)
@@ -1885,7 +1929,7 @@ ACTOR Future<std::string> readEntireFile_impl(Reference<S3BlobStoreEndpoint> bst
 		// the server will return the sha256 checksum we set when we uploaded the object in the
 		// GET response headers. See
 		// https://stackoverflow.com/questions/36540234/what-is-the-difference-getcontentmd5-and-getetag-of-aws-s3-putobjectresult
-		std::string checksumSHA256 = r->data.headers["x-amz-checksum-sha256"];
+		std::string checksumSHA256 = r->data.headers[bstore->headerPrefix + "checksum-sha256"];
 		if (checksumSHA256.empty()) {
 			// This is what is thrown elsewhere when no expected etag.
 			throw http_bad_response();
@@ -1923,12 +1967,12 @@ ACTOR Future<Void> writeEntireFileFromBuffer_impl(Reference<S3BlobStoreEndpoint>
 	// volunteer doesn't match that calculated serverside, the upload fails with:
 	// InvalidDigest</Code><Message>The Content-MD5 you specified was invalid.</Message>
 	if (bstore->knobs.enable_object_integrity_check) {
-		headers["x-amz-checksum-sha256"] = contentHash;
-		headers["x-amz-checksum-algorithm"] = "SHA256";
+		headers[bstore->headerPrefix + "checksum-sha256"] = contentHash;
+		headers[bstore->headerPrefix + "checksum-algorithm"] = "SHA256";
 	} else {
 		headers["Content-MD5"] = contentHash;
 	}
-	if (!CLIENT_KNOBS->BLOBSTORE_ENCRYPTION_TYPE.empty())
+	if (!bstore->isGcp && !CLIENT_KNOBS->BLOBSTORE_ENCRYPTION_TYPE.empty())
 		headers["x-amz-server-side-encryption"] = CLIENT_KNOBS->BLOBSTORE_ENCRYPTION_TYPE;
 	Reference<HTTP::IncomingResponse> r =
 	    wait(doRequest_impl(bstore, "PUT", resource, headers, pContent, contentLen, { 200 }));
@@ -2068,13 +2112,13 @@ ACTOR static Future<std::string> beginMultiPartUpload_impl(Reference<S3BlobStore
 	state std::string resource = bstore->constructResourcePath(bucket, object);
 	resource += "?uploads";
 	state HTTP::Headers headers;
-	if (!CLIENT_KNOBS->BLOBSTORE_ENCRYPTION_TYPE.empty())
+	if (!bstore->isGcp && !CLIENT_KNOBS->BLOBSTORE_ENCRYPTION_TYPE.empty())
 		headers["x-amz-server-side-encryption"] = CLIENT_KNOBS->BLOBSTORE_ENCRYPTION_TYPE;
 	if (bstore->knobs.enable_object_integrity_check) {
 		// CRITICAL: Adding x-amz-checksum-algorithm to multipart initiation means ALL parts
 		// must include checksums and completion request must include ChecksumSHA256 tags.
 		// AWS S3 will reject completion if any part checksum is missing.
-		headers["x-amz-checksum-algorithm"] = "SHA256";
+		headers[bstore->headerPrefix + "checksum-algorithm"] = "SHA256";
 	}
 	Reference<HTTP::IncomingResponse> r = wait(doRequest_impl(bstore, "POST", resource, headers, nullptr, 0, { 200 }));
 
@@ -2120,8 +2164,8 @@ ACTOR Future<std::string> uploadPart_impl(Reference<S3BlobStoreEndpoint> bstore,
 	// Send hash for content so blobstore can verify it
 	// Use SHA256 if integrity check is enabled, otherwise use MD5
 	if (bstore->knobs.enable_object_integrity_check) {
-		headers["x-amz-checksum-sha256"] = contentMD5;
-		headers["x-amz-checksum-algorithm"] = "SHA256";
+		headers[bstore->headerPrefix + "checksum-sha256"] = contentMD5;
+		headers[bstore->headerPrefix + "checksum-algorithm"] = "SHA256";
 	} else {
 		headers["Content-MD5"] = contentMD5;
 	}
@@ -2397,6 +2441,59 @@ TEST_CASE("/backup/s3/v4headers") {
 		s3.setV4AuthHeaders(verb, resource, headers, "20130524T000000Z", "20130524");
 		ASSERT(headers["Authorization"] ==
 		       "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/amazonaws/s3/aws4_request, "
+		       "SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
+		       "Signature=426f04e71e191fbc30096c306fe1b11ce8f026a7be374541862bbee320cce71c");
+		ASSERT(headers["x-amz-date"] == "20130524T000000Z");
+	}
+
+	// POST
+	{
+		S3BlobStoreEndpoint s3("s3.us-west-2.amazonaws.com", "443", "us-west-2", "proxy", "port", creds);
+		std::string verb("POST");
+		std::string resource("/simple.json");
+		HTTP::Headers headers;
+		headers["Host"] = "s3.us-west-2.amazonaws.com";
+		headers["Content-Type"] = "Application/x-amz-json-1.0";
+		s3.setV4AuthHeaders(verb, resource, headers, "20130524T000000Z", "20130524");
+		ASSERT(headers["Authorization"] ==
+		       "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-west-2/s3/aws4_request, "
+		       "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, "
+		       "Signature=cf095e36bed9cd3139c2e8b3e20c296a79d8540987711bf3a0d816b19ae00314");
+		ASSERT(headers["x-amz-date"] == "20130524T000000Z");
+		ASSERT(headers["Host"] == "s3.us-west-2.amazonaws.com");
+		ASSERT(headers["Content-Type"] == "Application/x-amz-json-1.0");
+	}
+
+	return Void();
+}
+
+TEST_CASE("/backup/s3/gcs/v4headers") {
+	S3BlobStoreEndpoint::Credentials creds{ "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "" };
+	// GET without query parameters
+	{
+		S3BlobStoreEndpoint s3("s3.googleapis.com", "443", "amazonaws", "proxy", "port", creds);
+		std::string verb("GET");
+		std::string resource("/test.txt");
+		HTTP::Headers headers;
+		headers["Host"] = "s3.googleapis.com";
+		s3.setV4AuthHeaders(verb, resource, headers, "20130524T000000Z", "20130524");
+		ASSERT(headers["Authorization"] ==
+		       "GOOG4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/amazonaws/s3/aws4_request, "
+		       "SignedHeaders=host;x-goog-content-sha256;x-goog-date, "
+		       "Signature=c6037f4b174f2019d02d7085a611cef8adfe1efe583e220954dc85d59cd31ba3");
+		ASSERT(headers["x-goog-date"] == "20130524T000000Z");
+	}
+
+	// GET with query parameters
+	{
+		S3BlobStoreEndpoint s3("s3.amazonaws.com", "443", "amazonaws", "proxy", "port", creds);
+		std::string verb("GET");
+		std::string resource("/test/examplebucket?Action=DescribeRegions&Version=2013-10-15");
+		HTTP::Headers headers;
+		headers["Host"] = "s3.amazonaws.com";
+		s3.setV4AuthHeaders(verb, resource, headers, "20130524T000000Z", "20130524");
+		ASSERT(headers["Authorization"] ==
+		       "GOOG4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/amazonaws/s3/aws4_request, "
 		       "SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
 		       "Signature=426f04e71e191fbc30096c306fe1b11ce8f026a7be374541862bbee320cce71c");
 		ASSERT(headers["x-amz-date"] == "20130524T000000Z");
